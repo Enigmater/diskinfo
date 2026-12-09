@@ -11,11 +11,15 @@ import zlib
 EXE = None
 
 
+# Генераторы создают минимальные двоичные структуры для анализаторов.
+# Это не полные тома для монтирования: тестам нужны конкретные поля и связи между ними.
 def put(b, pos, size, value):
+    # Общая запись целого числа little-endian в буфер образа.
     b[pos:pos + size] = int(value).to_bytes(size, 'little')
 
 
 def mbr_entry(b, slot, kind, first, count, boot=0):
+    # slot — индекс 0..3; first/count измеряются в логических секторах диска.
     p = 446 + 16 * slot
     put(b, p, 1, boot)
     put(b, p + 4, 1, kind)
@@ -25,6 +29,7 @@ def mbr_entry(b, slot, kind, first, count, boot=0):
 
 
 def crc32c(b):
+    # Сумма суперблока ext4: Castagnoli, начальное ~0, без финальной инверсии.
     c = 0xffffffff
     for x in b:
         c ^= x
@@ -34,6 +39,7 @@ def crc32c(b):
 
 
 def ext_super(blocks, checksum=True, wide=False):
+    # Блок 1024 байта, inode 256 байтов; wide включает формат 64-битных счётчиков.
     s = bytearray(1024)
     values = [(0, 4, 128), (4, 4, blocks), (12, 4, blocks // 2),
               (16, 4, 100), (20, 4, 1), (24, 4, 0), (32, 4, 8192),
@@ -51,6 +57,7 @@ def ext_super(blocks, checksum=True, wide=False):
 
 
 def mbr_ext():
+    # Один раздел Linux с LBA 8; суперблок находится в 1024 байтах от его начала.
     b = bytearray(512 * 256)
     mbr_entry(b, 0, 0x83, 8, 200)
     b[8 * 512 + 1024:8 * 512 + 2048] = ext_super(100)
@@ -58,6 +65,7 @@ def mbr_ext():
 
 
 def gpt_image(sector=512):
+    # Один и тот же макет с 512/4096-байтовыми секторами выявляет жёстко заданные 512.
     total = 256
     b = bytearray(total * sector)
     mbr_entry(b, 0, 0xee, 1, total - 1)
@@ -69,6 +77,7 @@ def gpt_image(sector=512):
     put(entries, 48, 8, 4)
     name = 'Данные'.encode('utf-16le')
     entries[56:56 + len(name)] = name
+    # Основная и резервная копии имеют разные адреса заголовков/таблиц, но общие записи.
     for here, other, table in [(1, total - 1, 2), (total - 1, 1, total - 2)]:
         h = bytearray(sector)
         h[:8] = b'EFI PART'
@@ -86,6 +95,7 @@ def gpt_image(sector=512):
 
 
 def resident(kind, value):
+    # Резидентный атрибут: 24 байта заголовка, затем значение, длина кратна 8.
     size = (24 + len(value) + 7) // 8 * 8
     a = bytearray(size)
     put(a, 0, 4, kind)
@@ -97,6 +107,7 @@ def resident(kind, value):
 
 
 def filename(name):
+    # Небольшой $FILE_NAME с длинным Win32-именем (namespace 1) в UTF-16LE.
     encoded = name.encode('utf-16le')
     value = bytearray(66 + len(encoded))
     value[64] = len(encoded) // 2
@@ -110,13 +121,15 @@ def data_attribute(negative=False):
     for p, size, v in [(0, 4, 0x80), (4, 4, 72), (8, 1, 1), (24, 8, 15),
                        (32, 2, 64), (40, 8, 8192), (48, 8, 8192), (56, 8, 8192)]:
         put(a, p, size, v)
-    # Two fragmented extents; the second delta may be negative.
+    # Два фрагмента MFT; смещение второго относительно первого бывает отрицательным.
+    # Заголовок 0x11 означает: один байт длины run и один байт знакового смещения LCN.
     a[64:71] = bytes([0x11, 8, 20 if negative else 4, 0x11, 8,
                       0xf0 if negative else 16, 0])
     return a
 
 
 def record(attrs, flags=1):
+    # FILE-запись 1024 байта: заголовок, USA, атрибуты, маркер конца и защищённые хвосты.
     r = bytearray(1024)
     r[:4] = b'FILE'
     for p, size, v in [(4, 2, 48), (6, 2, 3), (16, 2, 1), (20, 2, 56),
@@ -128,7 +141,7 @@ def record(attrs, flags=1):
         p += len(a)
     put(r, p, 4, 0xffffffff)
     put(r, 24, 4, p + 8)
-    # Save original sector tails, then apply on-disk protection.
+    # Сохраняем настоящие хвосты блоков в USA и записываем на их место контрольное число.
     for i in range(1, 3):
         r[48 + i * 2:50 + i * 2] = r[i * 512 - 2:i * 512]
         put(r, i * 512 - 2, 2, 0xabcd)
@@ -136,6 +149,8 @@ def record(attrs, flags=1):
 
 
 def ntfs_image(negative=False):
+    # Поток MFT содержит 8 записей и физически разбит на два участка по 4096 байтов.
+    # Запись 4 намеренно находится во втором фрагменте: линейное чтение дало бы неверный адрес.
     b = bytearray(512 * 256)
     mbr_entry(b, 0, 7, 8, 200, 0x80)
     boot = bytearray(512)
@@ -156,6 +171,7 @@ def ntfs_image(negative=False):
 
 
 def ebr_image():
+    # Два логических раздела. Адрес ссылки EBR отсчитывается от базы контейнера (LBA 8).
     b = bytearray(512 * 512)
     mbr_entry(b, 0, 0x0f, 8, 450)
     for current, following in [(8, 220), (220, None)]:
@@ -170,6 +186,8 @@ def ebr_image():
 
 class ImageTests(unittest.TestCase):
     def invoke(self, image, command='inspect', options=(), ok=True):
+        # Запускаем настоящий CLI на временном образе; Unicode-путь проверяется заодно.
+        # Сравниваем не только текст, но и код завершения при ожидаемых ошибках.
         with tempfile.TemporaryDirectory(prefix='diskinfo-') as directory:
             path = Path(directory) / 'образ.img'
             path.write_bytes(image)
@@ -376,6 +394,8 @@ class ImageTests(unittest.TestCase):
                 self.invoke(mbr_ext(), options=options, ok=False)
 
     def test_random_corruption_does_not_crash(self):
+        # Фиксированное зерно делает повреждения воспроизводимыми. Допустим обычный
+        # отказ разбора (код 1), но не авария процесса и не зависание дольше timeout.
         rng = random.Random(5)
         with tempfile.TemporaryDirectory(prefix='diskinfo-fuzz-') as directory:
             path = Path(directory) / 'mutated.img'

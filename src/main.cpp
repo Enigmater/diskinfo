@@ -1,3 +1,4 @@
+// Точка входа: параметры CLI, выбор раздела и границы обработки ошибок.
 #include "disk.hpp"
 #include <iostream>
 #include <algorithm>
@@ -14,6 +15,7 @@ void usage() {
       <<"Image sector size defaults to 512; device geometry is queried from the OS.\n";
 }
 uint64_t number(const std::string& s) {
+    // Не принимаем знак, пробелы и суффиксы: номера и размеры задаются десятичными цифрами.
     require(!s.empty() && std::all_of(s.begin(),s.end(),[](char c){return c>='0' && c<='9';}),"Expected unsigned decimal number");
     size_t used=0; auto n=std::stoull(s,&used); require(used==s.size(),"Invalid number"); return n;
 }
@@ -23,6 +25,7 @@ int run(const std::vector<std::string>& args) {
     if(command=="list") { require(args.size()==2,"list takes no arguments"); listDisks(); return 0; }
     require(command=="inspect" || command=="mft" || command=="probe","Unknown command; use --help");
     require(args.size()>=3,"Missing source; use --help");
+    // Отдельные флаги позволяют отличить значение по умолчанию от повторённой опции.
     uint32_t sector=0; uint64_t selected=0,start=0,limit=20; bool setPartition=false,setSector=false,setStart=false,setLimit=false;
     for(size_t i=3;i<args.size();i+=2) {
         require(i+1<args.size(),"Missing option value"); const auto& key=args[i]; auto val=number(args[i+1]);
@@ -38,6 +41,8 @@ int run(const std::vector<std::string>& args) {
       <<"\nAccess: read-only\nSize: "<<disk.size()<<" bytes\nLogical sector: "<<disk.sector()<<" bytes\n";
     if(disk.physicalSector()) std::cout<<"Physical sector: "<<disk.physicalSector()<<" bytes\n";
     if(command=="probe") {
+        // Проверка доступа не зависит от наличия MBR/GPT или поддерживаемой ФС.
+        // При неполном последнем секторе файла читаем последний полный сектор.
         require(disk.size()>=disk.sector(),"Source is smaller than one logical sector");
         auto first=disk.read(0,disk.sector());
         uint64_t lastLba=disk.size()/disk.sector()-1;
@@ -47,6 +52,7 @@ int run(const std::vector<std::string>& args) {
           <<"\nMBR signature: "<<(le(first,510,2)==0xaa55?"55 AA":"absent")<<'\n';
         return 0;
     }
+    // MBR/GPT разбирается один раз; фильтр --partition сохраняет исходную нумерацию.
     auto parts=partitions(disk);
     if(setPartition) require(std::any_of(parts.begin(),parts.end(),[&](const auto& p){return p.number==selected;}),"Partition not found");
     bool failed=false;
@@ -55,6 +61,7 @@ int run(const std::vector<std::string>& args) {
         std::cout<<"\nPartition "<<p.number<<"\n  Type: "<<p.type<<"\n  Name: "<<p.name
           <<"\n  First LBA: "<<p.first<<"\n  Sectors: "<<p.sectors<<"\n  Disk offset: "<<mul(p.first,disk.sector())
           <<" bytes\n  Size: "<<mul(p.sectors,disk.sector())<<" bytes\n  MBR bootable: "<<(p.bootable?"yes":"no / not applicable")<<'\n';
+        // Ошибку одного раздела запоминаем, но продолжаем анализ остальных.
         try { if(command=="mft") showMft(disk,p,start,limit); else inspectFs(disk,p); }
         catch(const std::exception& e) { failed=true; std::cerr<<"Partition "<<p.number<<" ERROR: "<<e.what()<<'\n'; }
     }
@@ -64,6 +71,7 @@ int run(const std::vector<std::string>& args) {
 }
 #ifdef _WIN32
 int wmain(int argc,wchar_t** argv) {
+    // Unicode-точка входа сохраняет кириллицу в путях. Дальше обе ОС используют UTF-8.
     SetConsoleOutputCP(CP_UTF8);
     std::vector<std::string> args;
     for(int i=0;i<argc;++i) {
@@ -75,5 +83,6 @@ int wmain(int argc,wchar_t** argv) {
 int main(int argc,char** argv) {
     std::vector<std::string> args(argv,argv+argc);
 #endif
+    // Ошибки открытия источника и разметки завершают команду с ненулевым кодом.
     try { return run(args); } catch(const std::exception& e) { std::cerr<<"ERROR: "<<e.what()<<'\n'; return 1; }
 }

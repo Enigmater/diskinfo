@@ -1,3 +1,5 @@
+// Метаданные файловых систем. Все смещения ниже локальны относительно раздела
+// или конкретной записи; класс Volume переводит адреса раздела в адреса диска.
 #include "disk.hpp"
 #include <algorithm>
 #include <cstring>
@@ -5,12 +7,16 @@
 
 namespace {
 struct Ntfs {
+    // sector/cluster/record — размеры в байтах; sectors — число секторов NTFS;
+    // mft/mirror — номера кластеров от начала тома, не абсолютные адреса диска.
     uint64_t sector=0,cluster=0,sectors=0,mft=0,mirror=0,record=0,serial=0;
 };
 Ntfs ntfs(const Volume& v) {
     auto b=v.read(0,512);
     require(std::memcmp(b.data()+3,"NTFS    ",8)==0,"Selected partition is not NTFS");
     require(le(b,510,2)==0xaa55,"Invalid NTFS boot signature");
+    // BPB: 11 — байт/сектор, 13 — секторов/кластер; расширенные поля:
+    // 40 — число секторов, 48/56 — кластеры MFT/MFTMirr, 64 — код размера записи.
     Ntfs n; n.sector=le(b,11,2); auto spc=le(b,13,1);
     require(power2(n.sector) && n.sector>=512 && n.sector<=4096,"Invalid NTFS sector size");
     require(power2(spc) && spc<=128,"Unsupported NTFS cluster encoding");
@@ -18,26 +24,34 @@ Ntfs ntfs(const Volume& v) {
     require(n.sectors>0 && mul(n.sectors,n.sector)<=v.length,"NTFS volume exceeds partition");
     require(n.mft<n.sectors/spc && n.mirror<n.sectors/spc,"NTFS MFT location outside volume");
     int encoded=static_cast<int>(le(b,64,1)); if(encoded>=128) encoded-=256;
+    // Знаковое поле: положительное число задаёт кластеры, отрицательное — 2^(-encoded)
+    // байтов. Например, 0xF6 = -10 означает запись размером 1024 байта.
     require(encoded!=0 && encoded>=-20,"Unsupported NTFS record size");
     n.record=encoded<0 ? (uint64_t(1)<<(-encoded)) : mul(static_cast<uint64_t>(encoded),n.cluster);
     require(power2(n.record) && n.record>=512 && n.record<=1024*1024,"Invalid NTFS record size");
     return n;
 }
+// Update Sequence Array (USA) позволяет обнаружить неполную запись на диск:
+// концы блоков содержат контрольное значение, а исходные байты хранятся в массиве USA.
 Bytes fixup(Bytes r) {
     require(r.size()>=512 && std::memcmp(r.data(),"FILE",4)==0,"MFT record signature is not FILE");
     size_t usa=static_cast<size_t>(le(r,4,2)),count=static_cast<size_t>(le(r,6,2));
-    // NTFS multi-sector transfer protection uses 512-byte strides.
+    // Защита MST использует шаг 512 байтов, независимо от размера сектора источника.
     require(count==r.size()/512+1 && usa>=42 && usa%2==0 && usa+count*2<=510,"Invalid MFT update sequence array");
     auto sequence=le(r,usa,2); require(sequence!=0,"Invalid MFT update sequence number");
     for(size_t i=1;i<count;++i) {
         size_t p=i*512-2;
         require(le(r,p,2)==sequence,"MFT fixup mismatch (torn or corrupt record)");
+        // Только после проверки восстанавливаем оригинальные два байта блока.
         r[p]=r[usa+i*2]; r[p+1]=r[usa+i*2+1];
     }
     return r;
 }
+// p/size — смещение и длина атрибута внутри уже исправленной FILE-записи.
+// Резидентное значение лежит в записи; нерезидентное описывает внешний поток кластеров.
 struct Attr { uint32_t type; size_t p,size; bool nonresident; };
 std::vector<Attr> attributes(const Bytes& r) {
+    // Заголовок FILE: 20 — начало атрибутов, 24/28 — занятая/выделенная длина записи.
     size_t used=static_cast<size_t>(le(r,24,4)),allocated=static_cast<size_t>(le(r,28,4));
     require(used<=r.size() && allocated==r.size() && used>=48,"Invalid MFT record bounds");
     size_t p=static_cast<size_t>(le(r,20,2));
@@ -45,6 +59,7 @@ std::vector<Attr> attributes(const Bytes& r) {
     require(p>=48 && p>=usaEnd && p%8==0 && p<used,"Invalid first MFT attribute offset");
     std::vector<Attr> out;
     while(p+4<=used) {
+        // 0xFFFFFFFF завершает список; остальные атрибуты имеют длину с шагом 8 байтов.
         auto type=static_cast<uint32_t>(le(r,p,4)); if(type==0xffffffffU) return out;
         require(p+16<=used,"Truncated MFT attribute");
         size_t size=static_cast<size_t>(le(r,p+4,4)); auto nr=le(r,p+8,1);
@@ -52,6 +67,7 @@ std::vector<Attr> attributes(const Bytes& r) {
         auto nameLen=le(r,p+9,1),nameOff=le(r,p+10,2);
         require(!nameLen || (nameOff>=(nr?64U:24U) && nameOff+nameLen*2<=size),"Invalid attribute name");
         if(!nr) {
+            // У резидентного атрибута +16 — длина значения, +20 — его локальное смещение.
             auto len=le(r,p+16,4),off=le(r,p+20,2);
             require(off>=24 && off<=size && len<=size-off,"Invalid resident value bounds");
         }
@@ -59,6 +75,8 @@ std::vector<Attr> attributes(const Bytes& r) {
     }
     throw std::runtime_error("Missing MFT attribute end marker");
 }
+// VCN — кластер внутри логического потока; LCN — кластер на томе.
+// Одна run-запись отображает count последовательных кластеров VCN на участок LCN.
 struct Run { uint64_t vcn,count,lcn; };
 std::vector<Run> runs(const Bytes& r,const Attr& a,const Ntfs& n,uint64_t expectedVcn) {
     require(a.nonresident,"MFT DATA must be nonresident");
@@ -69,11 +87,15 @@ std::vector<Run> runs(const Bytes& r,const Attr& a,const Ntfs& n,uint64_t expect
     std::vector<Run> out; bool terminated=false;
     while(p<end) {
         unsigned header=r[p++]; if(!header) { terminated=true; break; }
+        // Младшая тетрада заголовка — длина поля count, старшая — длина смещения LCN.
+        // Count беззнаковый, смещение LCN знаковое и относительно ПРЕДЫДУЩЕГО run.
         unsigned lenBytes=header&15,offBytes=header>>4;
         require(lenBytes>=1 && lenBytes<=8 && offBytes>=1 && offBytes<=8 && p+lenBytes+offBytes<=end,"Invalid/sparse MFT runlist");
         uint64_t count=le(r,p,lenBytes); p+=lenBytes; uint64_t delta=le(r,p,offBytes);
         bool negative=(r[p+offBytes-1]&0x80)!=0;
         if(negative) {
+            // Восстанавливаем модуль отрицательного числа в дополнительном коде,
+            // не полагаясь на сдвиги знаковых типов и их возможное переполнение.
             uint64_t mask=offBytes==8?UINT64_MAX:((uint64_t(1)<<(offBytes*8))-1);
             uint64_t magnitude=((~delta)&mask)+1;
             require(magnitude<=lcn,"Negative runlist LCN"); lcn-=magnitude;
@@ -87,6 +109,8 @@ std::vector<Run> runs(const Bytes& r,const Attr& a,const Ntfs& n,uint64_t expect
     return out;
 }
 Bytes readStream(const Volume& v,const Ntfs& n,const std::vector<Run>& mapping,uint64_t offset,size_t count) {
+    // Одна запись MFT может пересечь границу фрагмента. Читаем её частями и склеиваем
+    // в порядке виртуальных адресов, даже если фрагменты на диске идут иначе.
     Bytes out; out.reserve(count);
     while(count) {
         uint64_t vcn=offset/n.cluster; const Run* found=nullptr;
@@ -100,17 +124,23 @@ Bytes readStream(const Volume& v,const Ntfs& n,const std::vector<Run>& mapping,u
     return out;
 }
 uint32_t crc32c(const Bytes& b,size_t length) {
+    // CRC32C/Castagnoli отличается от CRC32 GPT полиномом. Для суперблока ext4
+    // начальное значение ~0, финального инвертирования результата здесь нет.
     uint32_t crc=0xffffffffU;
     for(size_t i=0;i<length;++i) { crc^=b[i]; for(int bit=0;bit<8;++bit) crc=(crc>>1)^((crc&1)?0x82f63b78U:0U); }
     return crc;
 }
 void ext(const Volume& v,const Bytes& s) {
+    // Основной суперблок ext расположен на 1024-м байте раздела и имеет длину 1024.
+    // Счётчики: 0 — inode, 4/8/12 — всего/резерв/свободно блоков, 16 — свободно inode.
     auto compat=le(s,92,4),incompat=le(s,96,4),ro=le(s,100,4);
     auto rev=le(s,76,4); require(rev<=1,"Unsupported ext revision");
     auto logBlock=le(s,24,4); require(logBlock<=6,"Invalid ext block size");
     uint64_t block=uint64_t(1024)<<logBlock;
     uint64_t blocks=le(s,4,4),freeBlocks=le(s,12,4),reserved=le(s,8,4);
     if(incompat&0x80) {
+        // При INCOMPAT_64BIT старшие половины счётчиков находятся по смещениям
+        // 336, 340 и 344. Без этого признака используются только младшие 32 бита.
         blocks|=le(s,336,4)<<32; reserved|=le(s,340,4)<<32; freeBlocks|=le(s,344,4)<<32;
         auto desc=le(s,254,2); require(desc>=64 && desc<=block && desc%8==0,"Invalid ext4 descriptor size");
     }
@@ -123,13 +153,18 @@ void ext(const Volume& v,const Bytes& s) {
     uint64_t groups=add(blocks-first,bpg-1)/bpg;
     require(inodes<=mul(groups,ipg),"Invalid ext inode/group count");
     bool modern=(incompat&(0x40|0x80|0x200|0x2000|0x8000|0x10000)) || (ro&(0x8|0x10|0x20|0x40|0x100|0x200|0x400));
+    // Сигнатура 0xEF53 общая для ext2/ext3/ext4. Уточняем поколение по возможностям;
+    // при отсутствии характерных признаков честно выводим только семейство.
     std::cout<<"  Filesystem: "<<(modern?"ext4":((compat&4)?"ext3/ext4 family":"ext2/ext4 family"))<<'\n';
     if(ro&0x400) {
+        // RO_COMPAT_METADATA_CSUM: CRC32C охватывает первые 1020 байтов, включая UUID.
+        // Последние четыре байта содержат саму контрольную сумму и в расчёт не входят.
         require(le(s,373,1)==1,"Unsupported ext4 checksum type");
         require(crc32c(s,1020)==le(s,1020,4),"ext4 superblock CRC32C mismatch");
         std::cout<<"  Superblock CRC32C: valid\n";
     }
     std::string uuid;
+    // UUID ext выводится в порядке байтов; смешанный порядок полей GUID здесь не нужен.
     for(size_t i=0;i<16;++i) { if(i==4 || i==6 || i==8 || i==10) uuid+='-'; uuid+=hex(le(s,104+i,1),2); }
     std::cout<<"  Label: "<<cleanText(s,120,16)<<"\n  UUID: "<<uuid
       <<"\n  Block size: "<<block<<" bytes\n  Blocks: "<<blocks<<"\n  Free blocks: "<<freeBlocks
@@ -151,6 +186,7 @@ void ext(const Volume& v,const Bytes& s) {
 }
 }
 void inspectFs(const Disk& d,const Partition& p) {
+    // Выбор анализатора по данным тома: тип раздела MBR/GPT может быть неточным.
     Volume v(d,p); require(v.length>=512,"Partition too small"); auto boot=v.read(0,512);
     if(std::memcmp(boot.data()+3,"NTFS    ",8)==0) {
         auto n=ntfs(v);
@@ -167,11 +203,15 @@ void inspectFs(const Disk& d,const Partition& p) {
 }
 void showMft(const Disk& d,const Partition& p,uint64_t start,uint64_t limit) {
     Volume v(d,p); auto n=ntfs(v);
+    // Запись №0 описывает сам файл $MFT. Её начало известно из BPB; следующие записи
+    // уже нельзя искать простым прибавлением адреса, поскольку MFT бывает фрагментирована.
     auto first=fixup(v.read(mul(n.mft,n.cluster),static_cast<size_t>(n.record)));
     auto attrs=attributes(first); std::vector<Run> mapping;
     uint64_t dataSize=0,initialized=0,expected=0; bool found=false;
     require(le(first,32,8)==0 && (le(first,22,2)&1),"Invalid MFT base record");
     for(const auto& a:attrs) require(a.type!=0x20,"MFT ATTRIBUTE_LIST requires extension-record bootstrap, unsupported");
+    // 0x80 — $DATA; нулевая длина имени выбирает основной, безымянный поток MFT.
+    // $ATTRIBUTE_LIST (0x20) самой MFT потребовал бы дополнительного обхода записей.
     for(const auto& a:attrs) if(a.type==0x80 && le(first,a.p+9,1)==0) {
         auto next=runs(first,a,n,expected);
         if(!found) { dataSize=le(first,a.p+48,8); initialized=le(first,a.p+56,8); found=true; }
@@ -185,6 +225,7 @@ void showMft(const Disk& d,const Partition& p,uint64_t start,uint64_t limit) {
     uint64_t errors=0;
     for(uint64_t i=start;i<end;++i) {
         std::cout<<"Record "<<i<<": ";
+        // Выделенные, но ещё не инициализированные байты не трактуем как FILE-записи.
         if(add(mul(i,n.record),n.record)>initialized) { std::cout<<"uninitialized\n"; continue; }
         try {
             auto r=readStream(v,n,mapping,mul(i,n.record),static_cast<size_t>(n.record));
@@ -196,14 +237,17 @@ void showMft(const Disk& d,const Partition& p,uint64_t start,uint64_t limit) {
                 if(!types.empty()) types+=','; types+="0x"+hex(a.type);
                 if(a.type==0x20) list=true;
                 if(a.type==0x30 && !a.nonresident) {
+                    // $FILE_NAME: 64 — длина имени, 65 — namespace, 66 — UTF-16LE.
                     size_t value=a.p+static_cast<size_t>(le(r,a.p+20,2)); auto len=le(r,a.p+16,4);
                     require(len>=66,"Short FILE_NAME attribute"); size_t chars=static_cast<size_t>(le(r,value+64,1));
                     require(66+chars*2<=len,"Truncated FILE_NAME");
                     int ns=static_cast<int>(le(r,value+65,1)); require(ns<=3,"Invalid FILE_NAME namespace");
                     int score=ns==2?0:(ns==0?1:2);
+                    // Namespace 2 — короткое DOS-имя; предпочитаем длинное Win32-имя.
                     if(score>rank) { name=utf16(r,value+66,chars); rank=score; }
                 }
                 if(a.type==0x80 && le(r,a.p+9,1)==0) {
+                    // Для внешнего $DATA общий логический размер берём из extent с VCN 0.
                     if(!a.nonresident) { size=le(r,a.p+16,4); hasSize=true; }
                     else if(le(r,a.p+16,8)==0) { size=le(r,a.p+48,8); hasSize=true; }
                 }
@@ -212,9 +256,11 @@ void showMft(const Disk& d,const Partition& p,uint64_t start,uint64_t limit) {
               <<", sequence="<<le(r,16,2)<<", name="<<(name.empty()?"<no FILE_NAME>":name);
             if(hasSize) std::cout<<", size="<<size;
             if(le(r,32,8)) std::cout<<", extension of record "<<(le(r,32,8)&0x0000ffffffffffffULL);
+            // В ссылке на базовую запись младшие 48 бит — её номер, старшие — sequence.
             std::cout<<", attributes=["<<types<<']';
             if(list) std::cout<<", ATTRIBUTE_LIST: extension attributes not followed";
             std::cout<<'\n';
+        // Сбой одной FILE-записи не скрывает остальные, но итоговый код будет ненулевым.
         } catch(const std::exception& e) { ++errors; std::cout<<"ERROR: "<<e.what()<<'\n'; }
     }
     require(!errors,std::to_string(errors)+" MFT record(s) failed validation");

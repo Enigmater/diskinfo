@@ -70,6 +70,30 @@ g++ -std=c++17 -D_FILE_OFFSET_BITS=64 -Wall -Wextra -Wpedantic \
 
 ## Использование
 
+### Запуск в WSL
+
+Linux-версию нужно собрать внутри WSL. Отдельный каталог сборки позволяет сохранить
+рядом Windows-версию и не смешивать CMake-кэши двух платформ:
+
+```bash
+cmake -S . -B build-linux -DCMAKE_BUILD_TYPE=Release
+cmake --build build-linux
+python3 tests/make_samples.py build-linux/samples
+./build-linux/diskinfo inspect build-linux/samples/gpt-ext4.img
+```
+
+Образы читаются как обычные файлы. В WSL 2 команда `list` показывает только блочные
+устройства, доступные подсистеме; `/mnt/c` предоставляет файлы Windows, а не сырой
+доступ к физическому диску. Отдельный диск можно подключить к WSL 2 через
+`wsl --mount … --bare` с правами администратора Windows; системный диск Windows
+этим способом подключить нельзя. Подробнее: [диски в WSL 2](https://learn.microsoft.com/en-us/windows/wsl/wsl2-mount-disk).
+
+Готовый `diskinfo.exe` при включённой интеграции WSL запускается как Windows-программа
+и использует Windows API и пути устройств. `sudo` в Linux не повышает права процесса
+до администратора Windows. См. [интеграцию Windows и WSL](https://learn.microsoft.com/en-us/windows/wsl/interop).
+
+### Команды
+
 ```text
 diskinfo list
 diskinfo probe SOURCE [--sector-size N]
