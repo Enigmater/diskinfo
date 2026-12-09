@@ -25,11 +25,15 @@ std::string hex(uint64_t v,int width=0);
 std::string utf16(const Bytes& b,size_t p,size_t units);
 std::string cleanText(const Bytes& b,size_t p,size_t n);
 std::string guid(const Bytes& b,size_t p);
+std::string humanBytes(uint64_t bytes);
+// Диапазон сырых служебных байтов; используется также при проверке копии без диска.
+struct DiskRange { uint64_t offset=0; Bytes data; };
 // Владеет файловым дескриптором/Windows HANDLE и закрывает его при уничтожении (RAII).
 // offset и count всегда в байтах от начала источника; read возвращает ровно count байтов.
 class Disk {
 public:
-    explicit Disk(const std::string& path,uint32_t sectorOverride=0);
+    explicit Disk(const std::string& path,uint32_t sectorOverride=0,bool writable=false);
+    Disk(uint64_t bytes,uint32_t sector,std::vector<DiskRange> ranges);
     ~Disk();
     // Копирование запрещено: два объекта не должны закрывать один и тот же дескриптор.
     Disk(const Disk&)=delete;
@@ -39,6 +43,13 @@ public:
     uint32_t sector() const { return sector_; }
     uint32_t physicalSector() const { return physicalSector_; }
     bool isDevice() const { return device_; }
+    bool isSnapshot() const { return memory_; }
+    const std::string& path() const { return path_; }
+    std::string identity() const;
+    intptr_t nativeHandle() const;
+    void guardRestore() const;
+    void write(uint64_t offset,const Bytes& data);
+    void flush();
 private:
 #ifdef _WIN32
     void* handle_=nullptr;
@@ -49,6 +60,9 @@ private:
     uint32_t sector_=512;
     uint32_t physicalSector_=0; // 0 означает, что физический размер не запрошен/неизвестен.
     bool device_=false;
+    bool writable_=false,memory_=false;
+    std::string path_;
+    std::vector<DiskRange> ranges_;
     // Низкоуровневое чтение; для устройства вызывается уже с выровненным запросом.
     void rawRead(uint64_t offset,uint8_t* buffer,size_t count) const;
 };
@@ -60,7 +74,14 @@ struct Partition {
     std::string type,name;
     bool bootable=false;
 };
-std::vector<Partition> partitions(const Disk& disk);
+struct MetadataRange { uint64_t offset=0,length=0; };
+struct LayoutInfo {
+    std::string scheme;
+    bool complete=true;
+    std::vector<MetadataRange> metadata;
+    std::vector<Partition> containers;
+};
+std::vector<Partition> partitions(const Disk& disk,LayoutInfo* layout=nullptr);
 void inspectFs(const Disk& disk,const Partition& p);
 void showMft(const Disk& disk,const Partition& p,uint64_t start,uint64_t limit);
 void listDisks();

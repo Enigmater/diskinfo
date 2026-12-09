@@ -148,7 +148,7 @@ def record(attrs, flags=1):
     return r
 
 
-def ntfs_image(negative=False):
+def ntfs_image(negative=False, external_bitmap=False):
     # Поток MFT содержит 8 записей и физически разбит на два участка по 4096 байтов.
     # Запись 4 намеренно находится во втором фрагменте: линейное чтение дало бы неверный адрес.
     b = bytearray(512 * 256)
@@ -163,7 +163,20 @@ def ntfs_image(negative=False):
     stream = bytearray(8192)
     stream[:1024] = record([filename('$MFT'), data_attribute(negative)])
     stream[1024:2048] = record([filename('Пример.txt'), resident(0x80, b'hello')])
+    volume_info = bytearray(12)
+    volume_info[8:10] = bytes([3, 1])
+    stream[3072:4096] = record([filename('$Volume'), resident(0x60, 'Учёба'.encode('utf-16le')),
+                               resident(0x70, volume_info)])
     stream[4096:5120] = record([filename('folder')], flags=3)
+    bitmap = bytes([0xff] * 5 + [0] * 20)  # 40 занятых кластеров из 200.
+    bitmap_attr = resident(0x80, bitmap)
+    if external_bitmap:
+        bitmap_attr = data_attribute()
+        for p, value in [(24, 0), (40, 512), (48, len(bitmap)), (56, len(bitmap))]:
+            put(bitmap_attr, p, 8, value)
+        bitmap_attr[64:72] = bytes([0x11, 1, 60, 0, 0, 0, 0, 0])
+        b[(8 + 60) * 512:(8 + 60) * 512 + len(bitmap)] = bitmap
+    stream[6144:7168] = record([filename('$Bitmap'), bitmap_attr])
     first, second = (20, 4) if negative else (4, 20)
     b[(8 + first) * 512:(8 + first) * 512 + 4096] = stream[:4096]
     b[(8 + second) * 512:(8 + second) * 512 + 4096] = stream[4096:]

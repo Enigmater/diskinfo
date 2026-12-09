@@ -1,0 +1,27 @@
+name: Build and test
+on: [push, pull_request, workflow_dispatch]
+jobs:
+  images:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+      - name: Build
+        run: cmake --build build --config Release --parallel 2
+      - name: Generated images and restore tests
+        run: ctest --test-dir build -C Release --output-on-failure
+      - name: Install Linux filesystem utilities
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ntfs-3g e2fsprogs
+      - name: Filesystems created by mkfs
+        if: runner.os == 'Linux'
+        run: python3 tests/test_real_filesystems.py build/diskinfo

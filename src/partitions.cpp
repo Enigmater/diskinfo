@@ -67,7 +67,7 @@ Gpt readGpt(const Disk& d,uint64_t lba) {
     require(crc32(g.entries)==le(g.h,88,4),"GPT entries CRC32 mismatch");
     return g;
 }
-std::vector<Partition> parseGpt(const Disk& d) {
+std::vector<Partition> parseGpt(const Disk& d,LayoutInfo& layout) {
     require(d.size()%d.sector()==0,"GPT disk length is not sector-aligned");
     Gpt primary,backup; std::string pe,be;
     // Копии проверяются независимо: повреждение основной допускает чтение резервной.
@@ -85,7 +85,21 @@ std::vector<Partition> parseGpt(const Disk& d) {
     if(!pe.empty()) std::cout<<"Warning: primary GPT invalid ("<<pe<<"); using backup\n";
     if(!be.empty()) std::cout<<"Warning: backup GPT invalid ("<<be<<")\n";
     const Gpt& g=pe.empty()?primary:backup;
+    layout.scheme="GPT"; layout.complete=pe.empty() && be.empty();
+    layout.metadata.push_back({0,d.sector()});
+    if(pe.empty()) {
+        layout.metadata.push_back({d.sector(),d.sector()});
+        layout.metadata.push_back({mul(primary.entryLba,d.sector()),mul(add(mul(primary.count,primary.entrySize),d.sector()-1)/d.sector(),d.sector())});
+    }
+    if(be.empty()) {
+        layout.metadata.push_back({d.size()-d.sector(),d.sector()});
+        layout.metadata.push_back({mul(backup.entryLba,d.sector()),mul(add(mul(backup.count,backup.entrySize),d.sector()-1)/d.sector(),d.sector())});
+    }
     std::cout<<"Disk GUID: "<<guid(g.h,56)<<"\nGPT CRC32: valid (selected copy)\n";
+    std::cout<<"GPT first usable LBA: "<<g.first<<"\nGPT last usable LBA: "<<g.last
+      <<"\nGPT usable size: "<<mul(g.last-g.first+1,d.sector())<<" bytes ("<<humanBytes(mul(g.last-g.first+1,d.sector()))
+      <<")\nGPT entry capacity: "<<g.count<<"\nGPT entry size: "<<g.entrySize<<" bytes"
+      <<"\nGPT selected table LBA: "<<g.entryLba<<"\nGPT alternate header LBA: "<<g.backup<<'\n';
     std::vector<Partition> out; std::set<std::string> ids;
     for(uint32_t i=0;i<g.count;++i) {
         size_t p=static_cast<size_t>(i)*g.entrySize;
@@ -100,6 +114,10 @@ std::vector<Partition> parseGpt(const Disk& d) {
         auto type=guid(g.entries,p);
         if(type=="EBD0A0A2-B9E5-4433-87C0-68B6B72699C7") type+=" (Microsoft basic data)";
         if(type=="0FC63DAF-8483-4772-8E79-3D69D8477DE4") type+=" (Linux filesystem)";
+        if(type=="C12A7328-F81F-11D2-BA4B-00A0C93EC93B") type+=" (EFI System Partition)";
+        if(type=="E3C9E316-0B5C-4DB8-817D-F92DF00215AE") type+=" (Microsoft Reserved - MSR; no filesystem expected)";
+        if(type=="DE94BBA4-06D1-4D40-A16A-BFD50179D6AC") type+=" (Windows Recovery)";
+        if(type=="0657FD6D-A4AB-43C4-84E5-0933C84B4F4F") type+=" (Linux swap)";
         Partition part{i+1,first,last-first+1,type,utf16(g.entries,p+56,36),false};
         std::cout<<"GPT entry "<<i+1<<": unique GUID="<<id<<", attributes=0x"<<hex(le(g.entries,p+48,8),16)<<'\n';
         out.push_back(part);
@@ -107,17 +125,22 @@ std::vector<Partition> parseGpt(const Disk& d) {
     noOverlap(out); return out;
 }
 }
-std::vector<Partition> partitions(const Disk& d) {
+std::vector<Partition> partitions(const Disk& d,LayoutInfo* result) {
+    LayoutInfo temporary; LayoutInfo& layout=result?*result:temporary; layout=LayoutInfo{};
     require(d.size()>=mul(2,d.sector()),"Source too small for a partitioned disk");
     auto m=d.read(0,512); require(le(m,510,2)==0xaa55,"Missing MBR signature (expected whole disk, not a partition)");
     bool protective=false; unsigned used=0;
     // GPT тоже содержит MBR в секторе 0. Раздел 0xEE защищает её от старых MBR-утилит.
     for(size_t i=0;i<4;++i) { auto t=le(m,446+16*i+4,1); if(t) ++used; if(t==0xee) protective=true; }
-    auto next=d.read(d.sector(),8);
-    if(protective || std::memcmp(next.data(),"EFI PART",8)==0) {
+    Bytes next;
+    // MBR-копия хранит только служебные секторы, а LBA 1 может быть данными.
+    // Для полного диска ошибка чтения всегда существенна; для снимка допустим пробел.
+    try { next=d.read(d.sector(),8); } catch(const std::exception&) { if(!d.isSnapshot() || protective) throw; }
+    if(protective || (next.size()==8 && std::memcmp(next.data(),"EFI PART",8)==0)) {
         // Гибридную таблицу не объединяем: MBR и GPT могут описывать одни области дважды.
-        require(!protective || used==1,"Hybrid MBR/GPT is not supported"); return parseGpt(d);
+        require(!protective || used==1,"Hybrid MBR/GPT is not supported"); return parseGpt(d,layout);
     }
+    layout.scheme="MBR"; layout.metadata.push_back({0,d.sector()});
     std::cout<<"Partition scheme: MBR\nDisk signature: 0x"<<hex(le(m,440,4),8)<<'\n';
     std::vector<Partition> out,primary; uint64_t extBase=0,extSize=0;
     // Таблица MBR: четыре записи по 16 байтов со смещения 446.
@@ -131,6 +154,7 @@ std::vector<Partition> partitions(const Disk& d) {
             // Расширенный раздел — контейнер для EBR, а не отдельная файловая система.
             // Проверяем его пересечения вместе с основными разделами, но не добавляем в out.
             require(!extBase,"Multiple extended containers unsupported"); extBase=first; extSize=n;
+            layout.containers.push_back(part);
             std::cout<<"Extended container: slot "<<i+1<<", LBA="<<first<<", sectors="<<n<<'\n';
         } else out.push_back(part);
     }
@@ -142,6 +166,7 @@ std::vector<Partition> partitions(const Disk& d) {
         require(seen.size()<4096 && seen.insert(current).second,"EBR loop or chain limit exceeded");
         require(current>=extBase && current<add(extBase,extSize),"EBR outside extended container");
         auto e=d.read(mul(current,d.sector()),512); require(le(e,510,2)==0xaa55,"Invalid EBR signature");
+        layout.metadata.push_back({mul(current,d.sector()),d.sector()});
         require(le(e,478+4,1)==0 && le(e,494+4,1)==0,"Unexpected third/fourth EBR entry");
         uint64_t t=le(e,450,1),relative=le(e,454,4),n=le(e,458,4);
         require(t && !extended(t) && relative>0,"Invalid logical partition entry");

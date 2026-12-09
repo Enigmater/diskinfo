@@ -27,7 +27,8 @@ args += ['-DNOMINMAX', '-DWIN32_LEAN_AND_MEAN', '-municode', '-static']
 output = 'build/diskinfo-asan.exe' if sanitize else 'build/diskinfo.exe'
 if sanitize:
     args += ['-fsanitize=address', '-g', '-fno-omit-frame-pointer']
-args += ['src/main.cpp', 'src/disk.cpp', 'src/partitions.cpp', 'src/filesystems.cpp', '-o', output]
+args += ['src/main.cpp', 'src/disk.cpp', 'src/partitions.cpp', 'src/filesystems.cpp',
+         'src/platform.cpp', 'src/hash.cpp', 'src/backup.cpp', '-o', output]
 print('Building', target, 'with', compiler, flush=True)
 result = subprocess.run(args, cwd=root, env=env)
 # Передаём код компилятора вызывающей оболочке, чтобы не скрыть неудачную сборку.

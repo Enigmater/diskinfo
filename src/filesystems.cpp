@@ -123,6 +123,100 @@ Bytes readStream(const Volume& v,const Ntfs& n,const std::vector<Run>& mapping,u
     }
     return out;
 }
+// Один безымянный поток $DATA системного файла: резидентное значение либо runlist.
+struct NtfsStream {
+    Bytes resident;
+    std::vector<Run> mapping;
+    uint64_t size=0,initialized=0;
+};
+NtfsStream dataStream(const Bytes& record,const Ntfs& n) {
+    auto aa=attributes(record); NtfsStream out; bool found=false; uint64_t expected=0;
+    for(const auto& a:aa) require(a.type!=0x20,"System-file ATTRIBUTE_LIST extension records are not supported");
+    for(const auto& a:aa) if(a.type==0x80 && le(record,a.p+9,1)==0) {
+        if(!a.nonresident) {
+            require(!found,"Duplicate resident DATA");
+            size_t p=a.p+static_cast<size_t>(le(record,a.p+20,2)),len=static_cast<size_t>(le(record,a.p+16,4));
+            out.resident=Bytes(record.begin()+static_cast<ptrdiff_t>(p),record.begin()+static_cast<ptrdiff_t>(p+len));
+            out.size=len; out.initialized=len; found=true;
+        } else {
+            require(!found || !out.mapping.empty(),"Mixed resident/nonresident DATA");
+            auto next=runs(record,a,n,expected);
+            if(!found) { out.size=le(record,a.p+48,8); out.initialized=le(record,a.p+56,8); }
+            expected=add(next.back().vcn,next.back().count);
+            out.mapping.insert(out.mapping.end(),next.begin(),next.end()); found=true;
+        }
+    }
+    require(found && out.initialized<=out.size,"Invalid/missing unnamed DATA");
+    if(!out.mapping.empty()) require(out.size<=mul(expected,n.cluster),"DATA size exceeds runlist coverage");
+    return out;
+}
+NtfsStream mftStream(const Volume& v,const Ntfs& n) {
+    auto first=fixup(v.read(mul(n.mft,n.cluster),static_cast<size_t>(n.record)));
+    require(le(first,32,8)==0 && (le(first,22,2)&1),"Invalid MFT base record");
+    auto out=dataStream(first,n);
+    require(!out.mapping.empty() && out.size%n.record==0,"Invalid nonresident MFT stream"); return out;
+}
+Bytes readData(const Volume& v,const Ntfs& n,const NtfsStream& stream,uint64_t offset,size_t count) {
+    require(offset<=stream.initialized && count<=stream.initialized-offset,"Read outside initialized NTFS DATA");
+    if(!stream.mapping.empty()) return readStream(v,n,stream.mapping,offset,count);
+    return Bytes(stream.resident.begin()+static_cast<ptrdiff_t>(offset),stream.resident.begin()+static_cast<ptrdiff_t>(offset+count));
+}
+Bytes systemRecord(const Volume& v,const Ntfs& n,const NtfsStream& mft,uint64_t id) {
+    auto r=fixup(readData(v,n,mft,mul(id,n.record),static_cast<size_t>(n.record)));
+    require((le(r,22,2)&1) && le(r,32,8)==0,"Invalid/inactive NTFS system record"); return r;
+}
+void ntfsDetails(const Volume& v,const Ntfs& n) {
+    uint64_t clusters=mul(n.sectors,n.sector)/n.cluster,capacity=mul(clusters,n.cluster);
+    std::cout<<"  Sectors per cluster: "<<n.cluster/n.sector<<"\n  Total clusters: "<<clusters
+      <<"\n  Cluster capacity: "<<capacity<<" bytes ("<<humanBytes(capacity)
+      <<")\n  Partition bytes outside cluster capacity: "<<v.length-capacity<<'\n';
+    auto mft=mftStream(v,n);
+    std::cout<<"  MFT DATA size: "<<mft.size<<" bytes\n  MFT valid data length: "<<mft.initialized
+      <<" bytes\n  MFT record capacity: "<<mft.size/n.record<<'\n';
+    try {
+        auto volume=systemRecord(v,n,mft,3); bool label=false,version=false;
+        for(const auto& a:attributes(volume)) if(!a.nonresident) {
+            size_t p=a.p+static_cast<size_t>(le(volume,a.p+20,2)),len=static_cast<size_t>(le(volume,a.p+16,4));
+            if(a.type==0x60) {
+                require(len%2==0,"Invalid VOLUME_NAME length");
+                auto name=utf16(volume,p,len/2); std::cout<<"  NTFS label: "<<(name.empty()?"<not set>":name)<<'\n'; label=true;
+            }
+            if(a.type==0x70) {
+                require(len>=12,"Truncated VOLUME_INFORMATION");
+                std::cout<<"  NTFS version: "<<le(volume,p+8,1)<<'.'<<le(volume,p+9,1)
+                  <<"\n  NTFS volume flags: 0x"<<hex(le(volume,p+10,2),4)
+                  <<"\n  NTFS dirty flag: "<<((le(volume,p+10,2)&1)?"set":"clear")<<'\n'; version=true;
+            }
+        }
+        if(!label) std::cout<<"  NTFS label: <not set>\n";
+        if(!version) std::cout<<"  NTFS version: unavailable (no VOLUME_INFORMATION)\n";
+    } catch(const std::exception& e) { std::cout<<"  NTFS volume metadata unavailable: "<<e.what()<<'\n'; }
+    try {
+        // $Bitmap (запись 6): один установленный бит означает занятый кластер.
+        // Сканируем порциями, не загружая многогигабайтную карту целиком в память.
+        auto bitmap=dataStream(systemRecord(v,n,mft,6),n); uint64_t bytes=add(clusters,7)/8;
+        require(bitmap.initialized>=bytes,"NTFS Bitmap is shorter than cluster count");
+        uint64_t used=0;
+        for(uint64_t offset=0;offset<bytes;) {
+            size_t count=static_cast<size_t>(std::min<uint64_t>(bytes-offset,1024*1024));
+            auto part=readData(v,n,bitmap,offset,count);
+            for(size_t i=0;i<part.size();++i) {
+                unsigned value=part[i];
+                if(offset+i==bytes-1 && clusters%8) value&=(1U<<static_cast<unsigned>(clusters%8))-1;
+                while(value) { used+=value&1U; value>>=1; }
+            }
+            offset+=count;
+        }
+        require(used<=clusters,"Invalid NTFS Bitmap usage");
+        std::cout<<"  Used clusters (Bitmap): "<<used<<"\n  Free clusters (Bitmap): "<<clusters-used
+          <<"\n  Used space (Bitmap): "<<mul(used,n.cluster)<<" bytes ("<<humanBytes(mul(used,n.cluster))
+          <<")\n  Free space (Bitmap): "<<mul(clusters-used,n.cluster)<<" bytes ("<<humanBytes(mul(clusters-used,n.cluster))<<")\n";
+    } catch(const std::exception& e) { std::cout<<"  NTFS Bitmap statistics unavailable: "<<e.what()<<'\n'; }
+    std::cout<<"  NTFS format name component limit: 255 UTF-16 code units\n"
+      <<"  NTFS format mechanisms: Unicode names, ACL, compression, EFS, sparse files, hard links, reparse points, named streams, quotas\n"
+      <<"  Runtime support and user quotas depend on the mounted driver; see OS volume details\n"
+      <<"  MFT reservation zone / reserved clusters: runtime OS data, not inferred from Bitmap\n";
+}
 uint32_t crc32c(const Bytes& b,size_t length) {
     // CRC32C/Castagnoli отличается от CRC32 GPT полиномом. Для суперблока ext4
     // начальное значение ~0, финального инвертирования результата здесь нет.
@@ -196,28 +290,22 @@ void inspectFs(const Disk& d,const Partition& p) {
           <<"\n  MFT mirror cluster: "<<n.mirror<<"\n  MFT partition offset: "<<mul(n.mft,n.cluster)
           <<" bytes\n  MFT disk offset: "<<add(v.base,mul(n.mft,n.cluster))<<" bytes"
           <<"\n  MFT record size: "<<n.record<<" bytes\n";
+        try { ntfsDetails(v,n); }
+        catch(const std::exception& e) { std::cout<<"  NTFS extended metadata unavailable: "<<e.what()<<'\n'; }
         return;
     }
     if(v.length>=2048) { auto s=v.read(1024,1024); if(le(s,56,2)==0xef53) { ext(v,s); return; } }
-    std::cout<<"  Filesystem: unknown or unsupported\n";
+    if(p.type.find("MSR")!=std::string::npos) std::cout<<"  Filesystem: none expected (Microsoft Reserved partition)\n";
+    else std::cout<<"  Filesystem: unknown or unsupported\n";
 }
 void showMft(const Disk& d,const Partition& p,uint64_t start,uint64_t limit) {
     Volume v(d,p); auto n=ntfs(v);
     // Запись №0 описывает сам файл $MFT. Её начало известно из BPB; следующие записи
     // уже нельзя искать простым прибавлением адреса, поскольку MFT бывает фрагментирована.
-    auto first=fixup(v.read(mul(n.mft,n.cluster),static_cast<size_t>(n.record)));
-    auto attrs=attributes(first); std::vector<Run> mapping;
-    uint64_t dataSize=0,initialized=0,expected=0; bool found=false;
-    require(le(first,32,8)==0 && (le(first,22,2)&1),"Invalid MFT base record");
-    for(const auto& a:attrs) require(a.type!=0x20,"MFT ATTRIBUTE_LIST requires extension-record bootstrap, unsupported");
     // 0x80 — $DATA; нулевая длина имени выбирает основной, безымянный поток MFT.
     // $ATTRIBUTE_LIST (0x20) самой MFT потребовал бы дополнительного обхода записей.
-    for(const auto& a:attrs) if(a.type==0x80 && le(first,a.p+9,1)==0) {
-        auto next=runs(first,a,n,expected);
-        if(!found) { dataSize=le(first,a.p+48,8); initialized=le(first,a.p+56,8); found=true; }
-        expected=add(next.back().vcn,next.back().count); mapping.insert(mapping.end(),next.begin(),next.end());
-    }
-    require(found && initialized<=dataSize && dataSize<=mul(expected,n.cluster) && dataSize%n.record==0,"Invalid MFT stream length");
+    auto stream=mftStream(v,n); const auto& mapping=stream.mapping;
+    uint64_t dataSize=stream.size,initialized=stream.initialized;
     uint64_t records=dataSize/n.record;
     require(start<records,"Start record outside MFT");
     uint64_t end=std::min(records,add(start,limit));

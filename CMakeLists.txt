@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.16)
-project(diskinfo VERSION 1.0 LANGUAGES CXX)
+project(diskinfo VERSION 2.0 LANGUAGES CXX)
 # Одна программа: платформенное чтение, разметка, файловые системы и CLI.
-add_executable(diskinfo src/main.cpp src/disk.cpp src/partitions.cpp src/filesystems.cpp)
+add_executable(diskinfo src/main.cpp src/disk.cpp src/partitions.cpp src/filesystems.cpp src/platform.cpp src/hash.cpp src/backup.cpp)
 target_compile_features(diskinfo PRIVATE cxx_std_17)
 if(MSVC)
   # /utf-8 сохраняет русские комментарии и исходники независимо от кодовой страницы ОС.
@@ -26,5 +26,7 @@ if(BUILD_TESTING)
   if(Python3_FOUND)
     add_test(NAME image_tests COMMAND ${Python3_EXECUTABLE}
       ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_images.py $<TARGET_FILE:diskinfo>)
+    add_test(NAME extension_tests COMMAND ${Python3_EXECUTABLE}
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_extensions.py $<TARGET_FILE:diskinfo>)
   endif()
 endif()
