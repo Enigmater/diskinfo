@@ -17,6 +17,9 @@ jobs:
         run: cmake --build build --config Release --parallel 2
       - name: Generated images and restore tests
         run: ctest --test-dir build -C Release --output-on-failure
+      - name: Read-only Windows system disk diagnostics
+        if: runner.os == 'Windows'
+        run: python tests/test_windows_system.py build/Release/diskinfo.exe
       - name: Install Linux filesystem utilities
         if: runner.os == 'Linux'
         run: |
@@ -24,4 +27,4 @@ jobs:
           sudo apt-get install -y ntfs-3g e2fsprogs
       - name: Filesystems created by mkfs
         if: runner.os == 'Linux'
-        run: python3 tests/test_real_filesystems.py build/diskinfo
+        run: sudo python3 tests/test_real_filesystems.py build/diskinfo

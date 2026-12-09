@@ -1,5 +1,6 @@
 """Linux integration with real mkfs structures. No physical devices are written."""
 from pathlib import Path
+import os
 import re
 import shutil
 import subprocess
@@ -72,6 +73,36 @@ class RealFilesystems(unittest.TestCase):
             value = int(re.search(r'^\s*'+ours+r': (\d+)', text, re.M).group(1))
             expected = int(re.search(r'^'+reference+r':\s*(\d+)', info, re.M).group(1))
             self.assertEqual(value, expected)
+
+    def test_loop_device_os_mapping_and_verification(self):
+        # Создаётся новое read-only loop-устройство только для нашего временного файла.
+        # Существующие диски не выбираются и никакие физические секторы не записываются.
+        if os.geteuid() != 0:
+            self.skipTest('Read-only loop/mount integration requires root')
+        disk, _ = self.filesystem(False)
+        setup = subprocess.run(['losetup', '--find', '--show', '--read-only', '--partscan', str(disk)],
+                               capture_output=True, text=True, timeout=30)
+        if setup.returncode:
+            self.skipTest('Loop devices unavailable: '+setup.stderr)
+        device = setup.stdout.strip()
+        self.assertRegex(device, r'^/dev/loop[0-9]+$')
+        mounted = False
+        mount = self.root/'mount point'
+        mount.mkdir()
+        try:
+            part = device+'p1'
+            self.assertTrue(Path(part).exists(), 'Kernel did not expose the partition')
+            self.command('mount', '-o', 'ro,noload', part, mount)
+            mounted = True
+            inspect = self.command(EXE, 'inspect', device)
+            for expected in ['Source type: physical/block device', 'OS filesystem: ext4',
+                             'Mount point: '+str(mount), 'OS space available to current user:']:
+                self.assertIn(expected, inspect)
+            self.assertIn('Partition 1: MATCH', self.command(EXE, 'verify', device))
+        finally:
+            if mounted:
+                self.command('umount', mount)
+            self.command('losetup', '--detach', device)
 
 
 if __name__ == '__main__':
