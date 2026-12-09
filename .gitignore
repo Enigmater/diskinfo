@@ -1,0 +1,5 @@
+/build*/
+/.tools/
+/tests/__pycache__/
+*.img
+*.exe
