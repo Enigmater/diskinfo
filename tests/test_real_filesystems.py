@@ -78,11 +78,15 @@ class RealFilesystems(unittest.TestCase):
         # Создаётся новое read-only loop-устройство только для нашего временного файла.
         # Существующие диски не выбираются и никакие физические секторы не записываются.
         if os.geteuid() != 0:
+            if os.environ.get('CI'):
+                self.fail('CI must execute loop-device integration as root')
             self.skipTest('Read-only loop/mount integration requires root')
         disk, _ = self.filesystem(False)
         setup = subprocess.run(['losetup', '--find', '--show', '--read-only', '--partscan', str(disk)],
                                capture_output=True, text=True, timeout=30)
         if setup.returncode:
+            if os.environ.get('CI'):
+                self.fail('CI must provide loop devices: '+setup.stderr)
             self.skipTest('Loop devices unavailable: '+setup.stderr)
         device = setup.stdout.strip()
         self.assertRegex(device, r'^/dev/loop[0-9]+$')

@@ -19,6 +19,8 @@ class WindowsSystem(unittest.TestCase):
         device = r'\\.\PhysicalDrive'+str(part['DiskNumber'])
         probe = subprocess.run([EXE, 'probe', device], capture_output=True, encoding='utf-8', timeout=30)
         if probe.returncode and 'Windows error 5' in probe.stderr:
+            if os.environ.get('CI'):
+                self.fail('CI must execute raw-disk diagnostics: '+probe.stderr)
             self.skipTest('Windows runner does not grant raw-disk read access')
         self.assertEqual(probe.returncode, 0, probe.stdout+probe.stderr)
         inspect = subprocess.run([EXE, 'inspect', device, '--partition', str(part['PartitionNumber'])],
